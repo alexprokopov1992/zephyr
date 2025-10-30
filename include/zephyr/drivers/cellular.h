@@ -207,6 +207,16 @@ typedef int (*cellular_api_set_apn)(const struct device *dev, const char *apn);
 typedef int (*cellular_api_set_callback)(const struct device *dev, cellular_event_mask_t mask,
 					 cellular_event_cb_t cb, void *user_data);
 
+typedef int (*cellular_api_send_sms)(const struct device *dev,
+                                      const char *phone_number,
+                                      const char *text);					
+									  
+/** API for making voice call */
+typedef int (*cellular_api_make_call)(const struct device *dev, const char *phone_number);
+
+/** API for ending voice call */
+typedef int (*cellular_api_end_call)(const struct device *dev);
+
 /** Cellular driver API */
 __subsystem struct cellular_driver_api {
 	cellular_api_configure_networks configure_networks;
@@ -216,6 +226,9 @@ __subsystem struct cellular_driver_api {
 	cellular_api_get_registration_status get_registration_status;
 	cellular_api_set_apn set_apn;
 	cellular_api_set_callback set_callback;
+	cellular_api_send_sms send_sms;
+	cellular_api_make_call make_call;
+	cellular_api_end_call end_call;
 };
 
 /**
@@ -401,6 +414,79 @@ static inline int cellular_set_callback(const struct device *dev, cellular_event
 	}
 
 	return api->set_callback(dev, mask, cb, user_data);
+}
+
+/**
+ * @brief Send SMS message
+ *
+ * @param dev Cellular device instance
+ * @param phone_number Destination phone number (E.164 format recommended)
+ * @param text SMS text message (ASCII, max 160 chars)
+ *
+ * @retval 0 if successful
+ * @retval -ENOSYS if API is not supported by cellular network device
+ * @retval -EINVAL if parameters invalid
+ * @retval -ENODEV if modem not ready
+ * @retval -EIO if sending failed
+ */
+static inline int cellular_send_sms(const struct device *dev,
+                                     const char *phone_number,
+                                     const char *text)
+{
+	const struct cellular_driver_api *api =
+		(const struct cellular_driver_api *)dev->api;
+
+	if (api->send_sms == NULL) {
+		return -ENOSYS;
+	}
+
+	return api->send_sms(dev, phone_number, text);
+}
+
+/**
+ * @brief Make voice call
+ *
+ * @param dev Cellular device instance
+ * @param phone_number Destination phone number (E.164 format recommended)
+ *
+ * @retval 0 if successful
+ * @retval -ENOSYS if API is not supported
+ * @retval -EINVAL if parameters invalid
+ * @retval -ENODEV if modem not ready
+ * @retval -EIO if call initiation failed
+ */
+static inline int cellular_make_call(const struct device *dev,
+                                      const char *phone_number)
+{
+    const struct cellular_driver_api *api =
+        (const struct cellular_driver_api *)dev->api;
+
+    if (api->make_call == NULL) {
+        return -ENOSYS;
+    }
+
+    return api->make_call(dev, phone_number);
+}
+
+/**
+ * @brief End active voice call
+ *
+ * @param dev Cellular device instance
+ *
+ * @retval 0 if successful
+ * @retval -ENOSYS if API is not supported
+ * @retval -EIO if hangup failed
+ */
+static inline int cellular_end_call(const struct device *dev)
+{
+    const struct cellular_driver_api *api =
+        (const struct cellular_driver_api *)dev->api;
+
+    if (api->end_call == NULL) {
+        return -ENOSYS;
+    }
+
+    return api->end_call(dev);
 }
 
 #ifdef __cplusplus

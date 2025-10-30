@@ -28,6 +28,17 @@ LOG_MODULE_REGISTER(modem_cellular, CONFIG_MODEM_LOG_LEVEL);
 #define MODEM_CELLULAR_PERIODIC_SCRIPT_TIMEOUT \
 	K_MSEC(CONFIG_MODEM_CELLULAR_PERIODIC_SCRIPT_MS)
 
+#define MODEM_CELLULAR_SMS_MAX_PHONE_LEN  (20)
+#define MODEM_CELLULAR_SMS_MAX_TEXT_LEN   (160)
+#define MODEM_CELLULAR_CALL_MAX_PHONE_LEN  (20)
+
+struct modem_cellular_sms {
+	char phone_number[MODEM_CELLULAR_SMS_MAX_PHONE_LEN];
+	char text[MODEM_CELLULAR_SMS_MAX_TEXT_LEN];
+	uint16_t text_len;
+};
+
+
 #define MODEM_CELLULAR_DATA_IMEI_LEN         (16)
 #define MODEM_CELLULAR_DATA_MODEL_ID_LEN     (65)
 #define MODEM_CELLULAR_DATA_IMSI_LEN         (23)
@@ -171,6 +182,15 @@ struct modem_cellular_data {
 
 	struct k_mutex api_lock;
 	struct modem_cellular_event_cb cb;
+
+	struct modem_chat_script_chat sms_chat[4];
+	struct modem_chat_script sms_script;
+	char sms_cmd_buf[64];
+	char sms_text_buf[MODEM_CELLULAR_SMS_MAX_TEXT_LEN + 1];
+
+	struct modem_chat_script_chat call_chat[2];
+    struct modem_chat_script call_script;
+    char call_cmd_buf[64];
 };
 
 struct modem_cellular_user_pipe {
@@ -627,6 +647,26 @@ MODEM_CHAT_MATCHES_DEFINE(unsol_matches,
 			  MODEM_CHAT_MATCH("+CEREG: ", ",", modem_cellular_chat_on_cxreg),
 			  MODEM_CHAT_MATCH("+CGREG: ", ",", modem_cellular_chat_on_cxreg),
 			  MODEM_CHAT_MATCH("APP RDY", "", modem_cellular_chat_on_modem_ready));
+
+MODEM_CHAT_MATCH_DEFINE(sms_prompt_match, "> ", "", NULL);
+static void modem_cellular_chat_on_sms_sent(struct modem_chat *chat, 
+                                             char **argv, uint16_t argc,
+                                             void *user_data)
+{
+	LOG_INF("SMS sent successfully");
+	// data не потрібна, тому прибираємо warning
+}
+
+MODEM_CHAT_MATCH_DEFINE(sms_sent_match, "+CMGS: ", "", modem_cellular_chat_on_sms_sent);
+
+static void modem_cellular_chat_on_call_initiated(struct modem_chat *chat, 
+                                                   char **argv, uint16_t argc,
+                                                   void *user_data)
+{
+    LOG_INF("Call initiated successfully");
+}
+
+MODEM_CHAT_MATCH_DEFINE(call_ok_match, "OK", "", modem_cellular_chat_on_call_initiated);
 
 MODEM_CHAT_MATCHES_DEFINE(abort_matches, MODEM_CHAT_MATCH("ERROR", "", NULL));
 
@@ -1939,6 +1979,205 @@ static inline int modem_cellular_cesq_parse_rsrq(uint8_t rsrq, int16_t *value)
 	return 0;
 }
 
+static int modem_cellular_make_call(const struct device *dev,
+                                     const char *phone_number)
+{
+    struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
+    int ret;
+
+    if (!phone_number) {
+        return -EINVAL;
+    }
+
+    if (strlen(phone_number) >= MODEM_CELLULAR_CALL_MAX_PHONE_LEN) {
+        LOG_ERR("Phone number too long");
+        return -EINVAL;
+    }
+
+    // Перевірка стану модему
+    if ((data->state != MODEM_CELLULAR_STATE_AWAIT_REGISTERED) &&
+        (data->state != MODEM_CELLULAR_STATE_CARRIER_ON)) {
+        LOG_ERR("Modem not ready for call (state: %d)", data->state);
+        return -ENODEV;
+    }
+
+    k_mutex_lock(&data->api_lock, K_FOREVER);
+
+    // Формування ATD команди
+    snprintk(data->call_cmd_buf, sizeof(data->call_cmd_buf), 
+             "ATD%s;", phone_number);
+
+    // Простий script без очікування додаткових відповідей
+    modem_chat_script_chat_init(&data->call_chat[0]);
+    modem_chat_script_chat_set_request(&data->call_chat[0], data->call_cmd_buf);
+    modem_chat_script_chat_set_response_matches(&data->call_chat[0], 
+                                                &ok_match, 1);
+
+    // Ініціалізувати script
+    modem_chat_script_init(&data->call_script);
+    modem_chat_script_set_script_chats(&data->call_script, data->call_chat, 1);
+    modem_chat_script_set_abort_matches(&data->call_script, 
+                                       abort_matches, ARRAY_SIZE(abort_matches));
+    modem_chat_script_set_callback(&data->call_script, 
+                                  modem_cellular_chat_callback_handler);
+    modem_chat_script_set_timeout(&data->call_script, 10);
+
+    LOG_INF("Initiating call to %s", phone_number);
+
+    // Виконати call script
+    ret = modem_chat_run_script(&data->chat, &data->call_script);
+    
+    if (ret < 0) {
+        LOG_ERR("Failed to initiate call: %d", ret);
+    } else {
+        LOG_INF("Call command sent successfully");
+    }
+
+    k_mutex_unlock(&data->api_lock);
+    return ret;
+}
+
+static int modem_cellular_end_call(const struct device *dev)
+{
+    struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
+    int ret;
+
+    k_mutex_lock(&data->api_lock, K_FOREVER);
+
+    // Спробувати AT+CHUP (стандартна команда для завершення дзвінка)
+    MODEM_CHAT_SCRIPT_CMDS_DEFINE(end_call_cmds,
+        MODEM_CHAT_SCRIPT_CMD_RESP("AT+CHUP", ok_match));
+    
+    MODEM_CHAT_SCRIPT_DEFINE(end_call_script, end_call_cmds,
+        abort_matches, modem_cellular_chat_callback_handler, 10);
+
+    LOG_INF("Ending call with AT+CHUP");
+
+    ret = modem_chat_run_script(&data->chat, &end_call_script);
+    
+    if (ret < 0) {
+        LOG_ERR("Failed to end call with AT+CHUP: %d", ret);
+        
+        // Якщо AT+CHUP не спрацював, спробуємо ATH0
+        MODEM_CHAT_SCRIPT_CMDS_DEFINE(end_call_ath_cmds,
+            MODEM_CHAT_SCRIPT_CMD_RESP("ATH0", ok_match));
+        
+        MODEM_CHAT_SCRIPT_DEFINE(end_call_ath_script, end_call_ath_cmds,
+            abort_matches, modem_cellular_chat_callback_handler, 10);
+
+        LOG_INF("Trying ATH0");
+        ret = modem_chat_run_script(&data->chat, &end_call_ath_script);
+        
+        if (ret < 0) {
+            LOG_ERR("Failed to end call with ATH0: %d", ret);
+        } else {
+            LOG_INF("Call ended with ATH0");
+        }
+    } else {
+        LOG_INF("Call ended successfully with AT+CHUP");
+    }
+
+    k_mutex_unlock(&data->api_lock);
+    return ret;
+}
+
+static int modem_cellular_send_sms(const struct device *dev,
+                                    const char *phone_number,
+                                    const char *text)
+{
+	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
+	int ret;
+	size_t text_len;
+
+	if (!phone_number || !text) {
+		return -EINVAL;
+	}
+
+	if (strlen(phone_number) >= MODEM_CELLULAR_SMS_MAX_PHONE_LEN) {
+		LOG_ERR("Phone number too long");
+		return -EINVAL;
+	}
+
+	text_len = strlen(text);
+	if (text_len >= MODEM_CELLULAR_SMS_MAX_TEXT_LEN) {
+		LOG_ERR("SMS text too long (%zu chars, max %d)", 
+			text_len, MODEM_CELLULAR_SMS_MAX_TEXT_LEN);
+		return -EINVAL;
+	}
+
+	// Перевірка стану модему
+	if ((data->state != MODEM_CELLULAR_STATE_AWAIT_REGISTERED) &&
+	    (data->state != MODEM_CELLULAR_STATE_CARRIER_ON)) {
+		LOG_ERR("Modem not ready for SMS (state: %d)", data->state);
+		return -ENODEV;
+	}
+
+	k_mutex_lock(&data->api_lock, K_FOREVER);
+
+	/* Крок 1: Встановити текстовий режим SMS (AT+CMGF=1) */
+	MODEM_CHAT_SCRIPT_CMDS_DEFINE(sms_mode_cmds,
+		MODEM_CHAT_SCRIPT_CMD_RESP("AT+CMGF=1", ok_match));
+	
+	MODEM_CHAT_SCRIPT_DEFINE(sms_mode_script, sms_mode_cmds,
+		abort_matches, modem_cellular_chat_callback_handler, 2);
+
+	ret = modem_chat_run_script(&data->chat, &sms_mode_script);
+	if (ret < 0) {
+		LOG_ERR("Failed to set SMS text mode: %d", ret);
+		goto unlock;
+	}
+
+	/* Крок 2: Динамічно створити SMS команди */
+	// Команда AT+CMGS
+	snprintk(data->sms_cmd_buf, sizeof(data->sms_cmd_buf), 
+		 "AT+CMGS=\"%s\"", phone_number);
+	
+	// Копіювати текст + Ctrl+Z
+	strncpy(data->sms_text_buf, text, sizeof(data->sms_text_buf) - 2);
+	data->sms_text_buf[text_len] = 0x1A;  // Ctrl+Z
+	data->sms_text_buf[text_len + 1] = '\0';
+
+	// Побудувати chat script динамічно
+	modem_chat_script_chat_init(&data->sms_chat[0]);
+	modem_chat_script_chat_set_request(&data->sms_chat[0], data->sms_cmd_buf);
+	modem_chat_script_chat_set_response_matches(&data->sms_chat[0], 
+						    &sms_prompt_match, 1);
+	
+	modem_chat_script_chat_init(&data->sms_chat[1]);
+	modem_chat_script_chat_set_request(&data->sms_chat[1], data->sms_text_buf);
+	modem_chat_script_chat_set_response_matches(&data->sms_chat[1], 
+						    &sms_sent_match, 1);
+
+	modem_chat_script_chat_init(&data->sms_chat[2]);
+	modem_chat_script_chat_set_request(&data->sms_chat[2], "");
+	modem_chat_script_chat_set_response_matches(&data->sms_chat[2], 
+						    &ok_match, 1);
+
+	// Ініціалізувати script
+	modem_chat_script_init(&data->sms_script);
+	modem_chat_script_set_script_chats(&data->sms_script, data->sms_chat, 3);
+	modem_chat_script_set_abort_matches(&data->sms_script, 
+					   abort_matches, ARRAY_SIZE(abort_matches));
+	modem_chat_script_set_callback(&data->sms_script, 
+				      modem_cellular_chat_callback_handler);
+	modem_chat_script_set_timeout(&data->sms_script, 10);
+
+	LOG_INF("Sending SMS to %s: %s", phone_number, text);
+
+	/* Крок 3: Виконати SMS script */
+	ret = modem_chat_run_script(&data->chat, &data->sms_script);
+	
+	if (ret < 0) {
+		LOG_ERR("Failed to send SMS: %d", ret);
+	} else {
+		LOG_INF("SMS sent successfully");
+	}
+
+unlock:
+	k_mutex_unlock(&data->api_lock);
+	return ret;
+}
+
 static int modem_cellular_get_signal(const struct device *dev,
 				     const enum cellular_signal_type type,
 				     int16_t *value)
@@ -2131,8 +2370,12 @@ static DEVICE_API(cellular, modem_cellular_api) = {
 	.get_registration_status = modem_cellular_get_registration_status,
 	.set_apn = modem_cellular_set_apn,
 	.set_callback = modem_cellular_set_callback,
+	.send_sms = modem_cellular_send_sms,
+	.make_call = modem_cellular_make_call,     // НОВЕ
+    .end_call = modem_cellular_end_call,       // НОВЕ
 };
 
+#ifdef CONFIG_PM_DEVICE
 static int modem_cellular_pm_action(const struct device *dev, enum pm_device_action action)
 {
 	struct modem_cellular_data *data = (struct modem_cellular_data *)dev->data;
@@ -2156,6 +2399,7 @@ static int modem_cellular_pm_action(const struct device *dev, enum pm_device_act
 
 	return ret;
 }
+#endif /* CONFIG_PM_DEVICE */
 
 static void net_mgmt_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event,
 				   struct net_if *iface)
@@ -2309,7 +2553,13 @@ static int modem_cellular_init(const struct device *dev)
 
 	modem_cellular_init_apn(data);
 
-	return pm_device_driver_init(dev, modem_cellular_pm_action);
+#ifndef CONFIG_PM_DEVICE
+	modem_cellular_delegate_event(data, MODEM_CELLULAR_EVENT_RESUME);
+#else
+	pm_device_init_suspended(dev);
+#endif /* CONFIG_PM_DEVICE */
+
+	return 0;
 }
 
 /*
